@@ -26,6 +26,10 @@ struct Item: Identifiable, Codable, Equatable {
     var base: Int64 = 0
     var dirty = true
     var uploaded = false
+    /// Fichier joint : le prompt auquel il appartient. Optionnel pour relire les anciennes notes.
+    var parentId: String?
+
+    var hasBlob: Bool { kind == .photo || kind == .file }
 
     var displayTitle: String {
         if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
@@ -36,7 +40,9 @@ struct Item: Identifiable, Codable, Equatable {
 }
 
 enum Kind: String, Codable, CaseIterable, Identifiable {
-    case prompt, feature, good, bad, photo, reminder, note
+    case prompt, feature, good, bad, photo, reminder, note, file
+    /// Les fichiers joints ne forment pas une section.
+    static var sections: [Kind] { allCases.filter { $0 != .file } }
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -47,6 +53,7 @@ enum Kind: String, Codable, CaseIterable, Identifiable {
         case .photo: return "Photos"
         case .reminder: return "Rappels"
         case .note: return "Notes"
+        case .file: return "Fichiers"
         }
     }
     var icon: String {
@@ -58,6 +65,7 @@ enum Kind: String, Codable, CaseIterable, Identifiable {
         case .photo: return "photo"
         case .reminder: return "bell"
         case .note: return "note.text"
+        case .file: return "paperclip"
         }
     }
 }

@@ -6,10 +6,9 @@ static int jpegEncoder(CLSID *out) {
     for (UINT i = 0; i < n; i++) if (!wcscmp(c[i].MimeType, L"image/jpeg")) { *out = c[i].Clsid; return 1; }
     return 0;
 }
-static bool importPhoto(const WCHAR *path, const std::string &pid) {
-    Bitmap src(path);
+/* respecte l'orientation enregistree par l'appareil photo */
+static bool orient(Bitmap &src) {
     if (src.GetLastStatus() != Ok || !src.GetWidth()) return false;
-    /* respecte l'orientation enregistree par l'appareil photo */
     UINT len = src.GetPropertyItemSize(0x0112);
     if (len) {
         std::vector<char> b(len); PropertyItem *p = (PropertyItem *)b.data();
@@ -20,16 +19,35 @@ static bool importPhoto(const WCHAR *path, const std::string &pid) {
             if (t != RotateNoneFlipNone) src.RotateFlip(t);
         }
     }
-    int w = src.GetWidth(), h = src.GetHeight(), longest = max(w, h);
-    if (longest > 2000) { w = max(1, MulDiv(w, 2000, longest)); h = max(1, MulDiv(h, 2000, longest)); }
+    return true;
+}
+static bool toJpeg(Bitmap &src, int maxSide, int q_, std::string &out, int &w, int &h) {
+    w = src.GetWidth(); h = src.GetHeight();
+    int longest = max(w, h);
+    if (longest > maxSide) { w = max(1, MulDiv(w, maxSide, longest)); h = max(1, MulDiv(h, maxSide, longest)); }
     Bitmap dst(w, h, PixelFormat24bppRGB);
     { Graphics g(&dst); g.Clear(Color(255, 255, 255)); g.SetInterpolationMode(InterpolationModeHighQualityBicubic); g.DrawImage(&src, 0, 0, w, h); }
     CLSID jpg; if (!jpegEncoder(&jpg)) return false;
-    ULONG quality = 80;
+    ULONG quality = q_;
     EncoderParameters ep; ep.Count = 1;
     ep.Parameter[0].Guid = EncoderQuality; ep.Parameter[0].Type = EncoderParameterValueTypeLong; ep.Parameter[0].NumberOfValues = 1; ep.Parameter[0].Value = &quality;
+    IStream *s = NULL;
+    if (CreateStreamOnHGlobal(NULL, TRUE, &s) != S_OK) return false;
+    bool ok = dst.Save(s, &jpg, &ep) == Ok;
+    if (ok) {
+        STATSTG st; HGLOBAL mem = NULL;
+        ok = s->Stat(&st, STATFLAG_NONAME) == S_OK && GetHGlobalFromStream(s, &mem) == S_OK;
+        if (ok) { out.assign((const char *)GlobalLock(mem), (size_t)st.cbSize.QuadPart); GlobalUnlock(mem); }
+    }
+    s->Release();
+    return ok;
+}
+static bool importPhoto(const WCHAR *path, const std::string &pid) {
+    Bitmap src(path);
+    std::string jpg; int w, h;
+    if (!orient(src) || !toJpeg(src, 2000, 80, jpg, w, h)) return false;
     Item i; i.id = newId(); i.pid = pid; i.kind = K_PHOTO; i.up = nowMs();
-    if (dst.Save(photoPath(i.id).c_str(), &jpg, &ep) != Ok) return false;
+    if (!writeAll(photoPath(i.id), jpg)) return false;
     double last = 0; for (auto &x : items) if (!x.deleted && x.kind == K_PHOTO) last = max(last, x.pos);
     i.pos = last + 1024;
     items.push_back(i); changed();
@@ -59,6 +77,8 @@ static void dropPhotos(HDROP d) {
     UINT n = DragQueryFileW(d, 0xFFFFFFFF, NULL, 0);
     for (UINT i = 0; i < n; i++) { WCHAR p[MAX_PATH]; if (DragQueryFileW(d, i, p, MAX_PATH)) v.push_back(p); }
     DragFinish(d);
+    if (page == 2) { for (auto &p : v) if (pdfImages.size() < 100) pdfImages.push_back(p); redraw(); return; }
+    if (page == 0 && curKind == K_PROMPT && findItem(curItem)) { attachMany(v, curItem); return; }
     if (!findProj(curProj)) { showToast(L"Crée d'abord un projet"); return; }
     selectKind(K_PHOTO);
     importMany(v, curProj);

@@ -1,19 +1,21 @@
 /* ---------------- Donnees et fichier local ---------------- */
-enum { K_PROMPT, K_FEATURE, K_GOOD, K_BAD, K_PHOTO, K_REMINDER, K_NOTE, K_COUNT };
-static const char *KIND_ID[K_COUNT] = { "prompt", "feature", "good", "bad", "photo", "reminder", "note" };
-static const WCHAR *KIND_LABEL[K_COUNT] = { L"Prompts", L"Fonctionnalités", L"Points forts", L"À corriger", L"Photos", L"Rappels", L"Notes" };
-static const WCHAR *KIND_NEW[K_COUNT] = { L"Nouveau prompt", L"Nouvelle idée", L"Nouveau point fort", L"Nouveau point", L"Ajouter des photos", L"Nouveau rappel", L"Nouvelle note" };
+enum { K_PROMPT, K_FEATURE, K_GOOD, K_BAD, K_PHOTO, K_REMINDER, K_NOTE, K_FILE, K_COUNT };
+#define K_SECTIONS K_FILE      /* les fichiers joints ne sont pas une section */
+static const char *KIND_ID[K_COUNT] = { "prompt", "feature", "good", "bad", "photo", "reminder", "note", "file" };
+static const WCHAR *KIND_LABEL[K_COUNT] = { L"Prompts", L"Fonctionnalités", L"Points forts", L"À corriger", L"Photos", L"Rappels", L"Notes", L"Fichiers" };
+static const WCHAR *KIND_NEW[K_COUNT] = { L"Nouveau prompt", L"Nouvelle idée", L"Nouveau point fort", L"Nouveau point", L"Ajouter des photos", L"Nouveau rappel", L"Nouvelle note", L"" };
 
 struct Proj { std::string id; std::wstring name; int color = 0; double pos = 0; bool deleted = false; long long up = 0, base = 0; bool dirty = true; };
 struct Item {
     std::string id, pid; int kind = 0; std::wstring title, body; bool done = false; double pos = 0; long long due = 0;
     bool deleted = false; long long up = 0, base = 0; bool dirty = true, uploaded = false; long long notified = 0;
+    std::string parent;   /* fichier joint : le prompt auquel il appartient */
 };
 static std::vector<Proj> projs;
 static std::vector<Item> items;
 static long long syncCursor = 0;
 static std::string syncOwner;
-static std::wstring dataDir, dataPath, bakPath, tmpPath, photoDir;
+static std::wstring dataDir, dataPath, bakPath, tmpPath, photoDir, fileDir;
 static bool dirtyFile = false;
 
 static long long nowMs() {
@@ -46,6 +48,16 @@ static std::wstring wide(const std::string &s) {
 static Proj *findProj(const std::string &id) { for (auto &p : projs) if (p.id == id && !p.deleted) return &p; return NULL; }
 static Item *findItem(const std::string &id) { for (auto &i : items) if (i.id == id && !i.deleted) return &i; return NULL; }
 static std::wstring photoPath(const std::string &id) { return photoDir + L"\\" + wide(id) + L".jpg"; }
+/* nom local d'un fichier joint : l'identifiant, plus une extension nettoyee */
+static std::wstring safeExt(const std::wstring &name) {
+    size_t dotAt = name.find_last_of(L'.');
+    if (dotAt == std::wstring::npos || name.size() - dotAt > 11 || name.size() - dotAt < 2) return L"";
+    for (size_t k = dotAt + 1; k < name.size(); k++) { WCHAR c = name[k]; if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'))) return L""; }
+    return name.substr(dotAt);
+}
+static std::wstring attachPath(const Item &i) { return fileDir + L"\\" + wide(i.id) + safeExt(i.title); }
+static std::wstring blobPath(const Item &i) { return i.kind == K_FILE ? attachPath(i) : photoPath(i.id); }
+static bool hasBlob(int kind) { return kind == K_PHOTO || kind == K_FILE; }
 static bool fileExists(const std::wstring &p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 static bool itemBefore(const Item *a, const Item *b) {
@@ -110,7 +122,8 @@ static bool parseData(const std::string &buf) {
             for (auto &m : map) if (m.first == op) i.pid = m.second;
             if (!i.pid.empty()) iv.push_back(i);
         }
-    } else if (!buf.compare(0, 4, "PBL2")) {
+    } else if (!buf.compare(0, 4, "PBL2") || !buf.compare(0, 4, "PBL3")) {
+        bool v3 = buf[3] == '3';
         cur = r.i64(); owner = r.str();
         unsigned n = r.u32();
         for (unsigned k = 0; k < n && r.ok; k++) {
@@ -122,21 +135,24 @@ static bool parseData(const std::string &buf) {
             Item i; i.id = r.str(); i.pid = r.str(); i.kind = r.u32() % K_COUNT; i.title = wide(r.str()); i.body = wide(r.str());
             i.pos = r.f64(); i.due = r.i64(); unsigned fl = r.u32();
             i.done = fl & 1; i.deleted = fl & 2; i.dirty = fl & 4; i.uploaded = fl & 8;
-            i.up = r.i64(); i.base = r.i64(); i.notified = r.i64(); iv.push_back(i);
+            i.up = r.i64(); i.base = r.i64(); i.notified = r.i64();
+            if (v3) i.parent = r.str();
+            iv.push_back(i);
         }
+        if (!v3) cur = 0;   /* on relit tout : l'ancienne version ignorait les fichiers joints */
     } else return false;
     if (!r.ok) return false;
     projs.swap(pv); items.swap(iv); syncCursor = cur; syncOwner = owner;
     return true;
 }
 static std::string serialize() {
-    std::string o = "PBL2"; put64(o, syncCursor); putS(o, syncOwner);
+    std::string o = "PBL3"; put64(o, syncCursor); putS(o, syncOwner);
     put32(o, (unsigned)projs.size());
     for (auto &p : projs) { putS(o, p.id); putS(o, utf8(p.name)); put32(o, p.color); putF(o, p.pos); put32(o, (p.deleted ? 1 : 0) | (p.dirty ? 2 : 0)); put64(o, p.up); put64(o, p.base); }
     put32(o, (unsigned)items.size());
     for (auto &i : items) {
         putS(o, i.id); putS(o, i.pid); put32(o, i.kind); putS(o, utf8(i.title)); putS(o, utf8(i.body)); putF(o, i.pos); put64(o, i.due);
-        put32(o, (i.done ? 1 : 0) | (i.deleted ? 2 : 0) | (i.dirty ? 4 : 0) | (i.uploaded ? 8 : 0)); put64(o, i.up); put64(o, i.base); put64(o, i.notified);
+        put32(o, (i.done ? 1 : 0) | (i.deleted ? 2 : 0) | (i.dirty ? 4 : 0) | (i.uploaded ? 8 : 0)); put64(o, i.up); put64(o, i.base); put64(o, i.notified); putS(o, i.parent);
     }
     return o;
 }
@@ -166,13 +182,14 @@ static bool initStorage() {
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, base))) return false;
     dataDir = std::wstring(base) + L"\\PromptBloc"; CreateDirectoryW(dataDir.c_str(), NULL);
     photoDir = dataDir + L"\\photos"; CreateDirectoryW(photoDir.c_str(), NULL);
+    fileDir = dataDir + L"\\fichiers"; CreateDirectoryW(fileDir.c_str(), NULL);
     dataPath = dataDir + L"\\notes.dat"; bakPath = dataDir + L"\\notes.bak"; tmpPath = dataDir + L"\\notes.tmp";
     std::string buf; int r = readAll(dataPath, buf);
     if (r == -1) return false;   /* ne jamais ecraser un fichier qu'on n'a pas pu lire */
     if (r == 1) {
         if (parseData(buf)) {
-            if (!buf.compare(0, 4, "PBL1")) {   /* copie des anciennes notes avant conversion */
-                if (!CopyFileW(dataPath.c_str(), (dataDir + L"\\notes-avant-v3.bak").c_str(), TRUE) && GetLastError() != ERROR_FILE_EXISTS) return false;
+            if (buf.compare(0, 4, "PBL3")) {   /* copie des anciennes notes avant conversion */
+                if (!CopyFileW(dataPath.c_str(), (dataDir + L"\\notes-avant-v4.bak").c_str(), TRUE) && GetLastError() != ERROR_FILE_EXISTS) return false;
                 dirtyFile = true;
             }
             return true;

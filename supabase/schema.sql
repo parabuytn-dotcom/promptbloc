@@ -8,3 +8,7 @@
 --
 -- Autoriser un compte (à lancer dans l'éditeur SQL) :
 -- insert into public.pb_members select id from auth.users where email = 'ton@email';
+--
+-- Fichiers joints (migration promptbloc_fichiers_joints) :
+--   pb_items.parent_id (uuid, prompt propriétaire) et nouveau type kind = 'file'
+--   bucket privé pb-files (10 Mo par fichier), chemin <user_id>/<id>, mêmes règles que pb-photos.

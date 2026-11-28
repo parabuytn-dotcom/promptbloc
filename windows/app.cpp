@@ -53,7 +53,7 @@ static const unsigned PALETTE[] = { 0xFF8A5C, 0x8B7CFF, 0x38BDF8, 0x3DD68C, 0xF4
 static unsigned projColor(const std::string &id) { Proj *p = findProj(id); return PALETTE[p ? p->color : 0]; }
 
 static HINSTANCE hInst;
-static HWND hMain, hTitle, hBody, hPreview, hDue;
+static HWND hMain, hTitle, hBody, hPreview, hDue, hResult;
 static std::string sessEmail, sessRefresh;       /* modifies uniquement sur le fil de l'interface */
 static std::wstring syncStatus;
 static volatile LONG syncBusy = 0;
@@ -61,6 +61,7 @@ static void afterMerge(void);
 static void redraw(void);
 static void showToast(const WCHAR *s);
 static void pickPhotos(void);
+static void layout(void);
 static void dropPhotos(HDROP d);
 static void checkReminders(void);
 static void removeTray(void);
@@ -77,7 +78,8 @@ static HFONT makeFont(int px, int weight, const WCHAR *face) {
 #include "draw.inc"
 
 /* ---------------- Etat de l'interface ---------------- */
-static int page = 0;                 /* 0 = projet, 1 = priorites */
+static int page = 0;                 /* 0 = projet, 1 = priorites, 2 = outils */
+static RECT cardPdf, cardOcr, attachRow;
 static int curKind = K_PROMPT;
 static std::string curProj, curItem, prioSel, loadedItem;
 static BOOL loadingUI = FALSE;
@@ -88,7 +90,9 @@ static WCHAR toast[160];
 
 enum Act { A_NONE, A_PRIOPAGE, A_PROJECT, A_ADDPROJ, A_RENPROJ, A_DELPROJ, A_PROMPT, A_ADDPR, A_DELPR,
            A_COPY, A_DONE, A_RANKCARD, A_TOP, A_UP, A_DOWN, A_BOTTOM, A_MARKDONE, A_OPEN,
-           A_KIND, A_ACCOUNT, A_SIGNOUT, A_PHOTO, A_PHOTODEL, A_PHOTOCAP, A_DUE };
+           A_KIND, A_ACCOUNT, A_SIGNOUT, A_PHOTO, A_PHOTODEL, A_PHOTOCAP, A_DUE,
+           A_BADCHECK, A_BADDEL, A_ATTACH, A_PATHS, A_FILEOPEN, A_FILEDEL, A_TOOLS,
+           A_PDFADD, A_PDFCLEAR, A_PDFLEVEL, A_PDFMAKE, A_PDFSHRINK, A_PDFSHOW, A_KEY, A_OCR, A_OCRCOPY, A_OCRNOTE, A_OCRPROMPT };
 struct Hit { RECT r; Act act; DWORD arg; };
 /* les zones cliquables designent les elements par leur rang dans cette liste, refaite a chaque affichage */
 static std::vector<std::string> keys;
@@ -199,6 +203,8 @@ static int slotOf(int i) { /* case occupee par la carte i pendant un glissement 
     return k >= dragTo ? k + 1 : k;
 }
 
+struct BadLayout { RECT title, body; bool found; };
+static BadLayout activeBad(void);
 /* ---------------- Mise en page des champs de saisie ---------------- */
 static void updateScrollbar(HWND h) {
     if (!IsWindowVisible(h)) return;
@@ -220,9 +226,9 @@ static void layout(void) {
     RECT rc; GetClientRect(hMain, &rc);
     int W = rc.right, H = rc.bottom, side = S(240), m = S(28);
     int headH = page == 0 ? S(146) : S(100);
-    areaSide = mkr(0, S(192), side, H - S(192) - S(134));
+    areaSide = mkr(0, S(242), side, H - S(242) - S(134));
     int x = side + m;
-    areaList = mkr(x, headH, curKind == K_PHOTO ? W - x - S(20) : S(300), H - headH - S(20));
+    areaList = mkr(x, headH, curKind == K_PHOTO ? W - x - S(20) : curKind == K_BAD ? W - x - S(18) : S(300), H - headH - S(20));
     int ex = x + S(318);
     cardEditor = mkr(ex, headH, W - ex - m, H - headH - S(24));
     int pw = max(S(340), (W - side - 2 * m) * 42 / 100);
@@ -230,18 +236,31 @@ static void layout(void) {
     if (page == 1) areaPrio = mkr(x, S(100), cardPreview.left - S(18) - x, H - S(120));
 
     Item *cur = findItem(curItem);
-    BOOL edit = page == 0 && curKind != K_PHOTO && cur != NULL;
+    BOOL edit = page == 0 && curKind != K_PHOTO && curKind != K_BAD && cur != NULL;
     BOOL rem = edit && cur->kind == K_REMINDER;
     RECT t = mkr(cardEditor.left + S(22), cardEditor.top + S(18), cardEditor.right - cardEditor.left - S(44), S(34));
-    place(hTitle, t, edit);
+    BOOL badMode = page == 0 && curKind == K_BAD;
+    if (!badMode) place(hTitle, t, edit);
     titleLine = mkr(t.left, t.bottom + S(10), t.right - t.left, 1);
     dueRow = mkr(t.left, titleLine.bottom + S(12), t.right - t.left, rem ? S(82) : 0);
     place(hDue, mkr(dueRow.left + S(12), dueRow.top + S(8), S(150), S(22)), rem);
-    RECT b = { t.left, dueRow.bottom + S(12), cardEditor.right - S(12), cardEditor.bottom - S(78) };
-    place(hBody, b, edit);
+    int attachH = edit && cur->kind == K_PROMPT ? S(80) : 0;
+    attachRow = mkr(t.left, cardEditor.bottom - S(74) - attachH, t.right - t.left, attachH);
+    RECT b = { t.left, dueRow.bottom + S(12), cardEditor.right - S(12), cardEditor.bottom - S(78) - attachH };
+    if (!badMode) place(hBody, b, edit);
     RECT pv = { cardPreview.left + S(22), cardPreview.top + S(104), cardPreview.right - S(12), cardPreview.bottom - S(130) };
     place(hPreview, pv, page == 1 && findItem(prioSel) != NULL);
-    updateScrollbar(hBody); updateScrollbar(hPreview);
+    int pdfW = max(S(300), (W - side - 2 * m - S(16)) * 40 / 100);
+    cardPdf = mkr(x, S(100), pdfW, H - S(118));
+    cardOcr = mkr(cardPdf.right + S(16), S(100), W - m - cardPdf.right - S(16), H - S(118));
+    RECT res = { cardOcr.left + S(32), cardOcr.top + S(154), cardOcr.right - S(24), cardOcr.bottom - S(106) };
+    place(hResult, res, page == 2);
+    if (page == 0 && curKind == K_BAD) {   /* champs poses directement sur la carte active */
+        BadLayout bl = activeBad();
+        place(hTitle, bl.title, bl.found && bl.title.top >= areaList.top && bl.title.bottom <= areaList.bottom);
+        place(hBody, bl.body, bl.found && bl.body.top >= areaList.top && bl.body.bottom <= areaList.bottom);
+    }
+    updateScrollbar(hBody); updateScrollbar(hPreview); updateScrollbar(hResult);
 }
 static void redraw(void) { InvalidateRect(hMain, NULL, FALSE); }
 
@@ -292,8 +311,14 @@ static void paintSidebar(Graphics &g, int H) {
     gradRound(g, badge, S(11), C_A1, C_A2);
     text(g, num, badge, fCaps, 0xFFFFFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     addHit(nav, A_PRIOPAGE);
+    RECT nv = mkr(S(12), S(136), side - S(24), S(46));
+    if (page == 2) { gradRound(g, nv, S(11), C_A1, C_A2, 46); strokeRound(g, nv, S(11), col(C_A2, 110)); }
+    else if (isHot(A_TOOLS)) fillRound(g, nv, S(11), col(C_HOVER));
+    icon(g, IC_PEN, nv.left + S(22), (nv.top + nv.bottom) / 2, col(page == 2 ? C_TEXT : C_SOFT));
+    text(g, L"Outils", mkr(nv.left + S(42), nv.top, S(150), S(46)), fBold, page == 2 ? C_TEXT : C_SOFT);
+    addHit(nv, A_TOOLS);
 
-    text(g, L"MES PROJETS", mkr(S(24), S(156), S(180), S(24)), fCaps, C_MUTED);
+    text(g, L"MES PROJETS", mkr(S(24), S(206), S(180), S(24)), fCaps, C_MUTED);
     std::vector<Proj *> pl = listProjs();
     clampScroll(&scrollSide, &maxSide, (int)pl.size() * S(44), areaSide);
     g.SetClip(toR(areaSide));
@@ -382,6 +407,9 @@ static void paintPhotos(Graphics &g, const std::vector<Item *> &list) {
     if (list.empty()) emptyState(g, areaList, L"Aucune photo", L"Ajoute des images avec le bouton, ou glisse-les dans la fenêtre.");
 }
 
+static void paintBadPage(Graphics &g);
+static void paintAttachments(Graphics &g, const Item &prompt, RECT area);
+static void paintToolsPage(Graphics &g, int W, int H);
 static void paintProjectPage(Graphics &g, int W, int H) {
     int x = S(240) + S(28);
     Proj *pr = findProj(curProj);
@@ -403,7 +431,7 @@ static void paintProjectPage(Graphics &g, int W, int H) {
     text(g, s, mkr(x + S(24), S(62), S(400), S(22)), fSmall, C_MUTED);
     /* sections */
     int cx = x;
-    for (int k = 0; k < K_COUNT; k++) {
+    for (int k = 0; k < K_SECTIONS; k++) {
         int n = 0; for (Item *it : listItems(curProj, k)) if (!it->done) n++;
         if (n) wsprintfW(s, L"%s  %d", KIND_LABEL[k], n); else lstrcpynW(s, KIND_LABEL[k], 160);
         int cw = textWidth(s, fBold) + S(24);
@@ -417,6 +445,7 @@ static void paintProjectPage(Graphics &g, int W, int H) {
 
     std::vector<Item *> list = listItems(curProj, curKind);
     if (curKind == K_PHOTO) { paintPhotos(g, list); return; }
+    if (curKind == K_BAD) { paintBadPage(g); return; }
     int pitch = S(94);
     clampScroll(&scrollList, &maxList, (int)list.size() * pitch, areaList);
     g.SetClip(toR(areaList));
@@ -466,11 +495,12 @@ static void paintProjectPage(Graphics &g, int W, int H) {
             paintButton(g, b, lab[k], IC_NONE, ST_SOFT, isHot(A_DUE, k), TRUE); addHit(b, A_DUE, k);
         }
     }
+    if (cur->kind == K_PROMPT) paintAttachments(g, *cur, attachRow);
     int fy = cardEditor.bottom - S(60);
     g.FillRectangle(&ln, cardEditor.left + 1, fy - S(10), cardEditor.right - cardEditor.left - 2, 1);
-    button(g, mkr(cardEditor.left + S(16), fy + S(4), S(160), S(40)), cur->done ? L"À refaire" : L"Marquer terminé",
+    button(g, mkr(cardEditor.left + S(16), fy + S(4), S(166), S(40)), cur->done ? L"À refaire" : L"Marquer terminé",
            cur->done ? IC_UNDO : IC_CHECK, cur->done ? ST_SOFT : ST_SUCCESS, A_DONE);
-    button(g, mkr(cardEditor.left + S(186), fy + S(4), S(40), S(40)), L"", IC_TRASH, ST_DANGER, A_DELPR);
+    button(g, mkr(cardEditor.left + S(192), fy + S(4), S(40), S(40)), L"", IC_TRASH, ST_DANGER, A_DELPR);
     button(g, mkr(cardEditor.right - S(136), fy + S(4), S(120), S(40)), L"Copier", IC_COPY, ST_PRIMARY, A_COPY);
 }
 
@@ -571,7 +601,7 @@ static void paint(HDC out) {
         nHits = 0;
         keys.clear();
         paintSidebar(g, H);
-        if (page == 0) paintProjectPage(g, W, H); else paintPriorityPage(g);
+        if (page == 0) paintProjectPage(g, W, H); else if (page == 1) paintPriorityPage(g); else paintToolsPage(g, W, H);
         if (toast[0]) {
             int tw = textWidth(toast, fBold) + S(62);
             RECT r = mkr(S(240) + (W - S(240) - tw) / 2, S(4), tw, S(26));
@@ -606,6 +636,9 @@ static std::wstring getText(HWND h) {
 static void loadEditor(void) {
     Item *i = findItem(curItem);
     loadingUI = TRUE;
+    BOOL bad = curKind == K_BAD;
+    SendMessageW(hTitle, WM_SETFONT, (WPARAM)(bad ? fBold : fTitle), TRUE);
+    SendMessageW(hBody, WM_SETFONT, (WPARAM)(bad ? fText : fMono), TRUE);
     SetWindowTextW(hTitle, i ? i->title.c_str() : L"");
     SetWindowTextW(hBody, i ? i->body.c_str() : L"");
     SetWindowTextW(hDue, i ? formatDue(i->due).c_str() : L"");
@@ -614,7 +647,7 @@ static void loadEditor(void) {
     layout(); redraw();
 }
 static std::string firstItem(void) {
-    if (curKind == K_PHOTO) return "";
+    if (curKind == K_PHOTO || curKind == K_BAD) return "";
     std::vector<Item *> v = listItems(curProj, curKind);
     return v.empty() ? "" : v[0]->id;
 }
@@ -686,7 +719,17 @@ static void movePriority(int from, int to) {
 
 #include "dialog.inc"
 #include "sync.inc"
+static bool orient(Bitmap &src);
+static bool toJpeg(Bitmap &src, int maxSide, int q_, std::string &out, int &w, int &h);
+#include "extras.inc"
+#include "tools.inc"
 #include "photos.inc"
+static BadLayout activeBad(void) {
+    BadLayout b = { {0,0,0,0}, {0,0,0,0}, false };
+    for (auto &c : badCards()) if (c.id == curItem) { b.title = c.title; b.body = c.body; b.found = true; }
+    return b;
+}
+static void showTools(void) { page = 2; layout(); redraw(); SetFocus(hMain); }
 
 /* ---------------- Actions ---------------- */
 static void newProject(void) {
@@ -711,7 +754,11 @@ static void renameProject(void) {
 }
 static void removeItem(Item &i) {
     i.deleted = true; stamp(i);
-    if (i.kind == K_PHOTO) DeleteFileW(photoPath(i.id).c_str());
+    if (hasBlob(i.kind)) DeleteFileW(blobPath(i).c_str());
+    if (i.kind == K_PROMPT) {
+        std::string owner = i.id;
+        for (auto &f : items) if (!f.deleted && f.kind == K_FILE && f.parent == owner) { f.deleted = true; stamp(f); DeleteFileW(attachPath(f).c_str()); }
+    }
 }
 static void deleteProject(void) {
     Proj *p = findProj(curProj);
@@ -736,6 +783,7 @@ static void newItem(void) {
     i.pos = last + 1024;
     items.push_back(i); changed();
     curItem = i.id;
+    if (curKind == K_BAD) { loadEditor(); scrollToActive(); layout(); redraw(); SetFocus(hTitle); return; }
     scrollList = curKind == K_REMINDER ? max(0, (todo - 1) * S(94)) : max(0, todo * S(94) - (int)(areaList.bottom - areaList.top));
     loadEditor(); SetFocus(hTitle);
 }
@@ -743,7 +791,7 @@ static void deleteItem(void) {
     Item *i = findItem(curItem);
     if (!i) return;
     std::string id = i->id;
-    if ((!i->title.empty() || !i->body.empty()) && !confirm(L"Supprimer cet élément ?", L"Il sera aussi supprimé sur l'iPhone.")) return;
+    if ((!i->title.empty() || !i->body.empty() || !attachments(id).empty()) && !confirm(L"Supprimer cet élément ?", L"Il sera aussi supprimé sur l'iPhone.")) return;
     i = findItem(id);
     if (i) removeItem(*i);
     curItem = firstItem(); loadEditor(); SetFocus(hMain);
@@ -807,12 +855,60 @@ static void account(void) {
 static void run(Act a, const std::string &id, int n) {
     switch (a) {
     case A_PRIOPAGE: showPriorities(); break;
-    case A_PROJECT: selectProject(id); break;
+    case A_PROJECT:
+        if (page == 2) { curProj = id; curItem = ""; redraw(); }
+        else selectProject(id);
+        break;
     case A_KIND: selectKind(n); break;
     case A_ADDPROJ: newProject(); break;
     case A_RENPROJ: if (page == 0) renameProject(); break;
     case A_DELPROJ: deleteProject(); break;
-    case A_PROMPT: curItem = id; loadEditor(); SetFocus(hMain); break;
+    case A_PROMPT:
+        curItem = id; loadEditor();
+        if (curKind == K_BAD) { scrollToActive(); layout(); redraw(); SetFocus(hBody); } else SetFocus(hMain);
+        break;
+    case A_BADCHECK: { Item *i = findItem(id); if (i) { i->done = !i->done; stamp(*i); layout(); redraw(); } break; }
+    case A_BADDEL: {
+        Item *i = findItem(id); if (!i) break;
+        if ((!i->title.empty() || !i->body.empty()) && !confirm(L"Supprimer ce point ?", L"Il sera aussi supprimé sur l'iPhone.")) break;
+        i = findItem(id); if (i) removeItem(*i);
+        if (curItem == id) curItem = "";
+        loadEditor(); break;
+    }
+    case A_ATTACH: { std::string owner = curItem; std::vector<std::wstring> v = chooseFiles(L"Tous les fichiers\0*.*\0"); if (!v.empty()) attachMany(v, owner); break; }
+    case A_PATHS: copyPaths(curItem); break;
+    case A_FILEOPEN: openAttachment(id); break;
+    case A_FILEDEL: {
+        if (!confirm(L"Retirer ce fichier ?", L"Il sera aussi retiré sur l'iPhone. Ton fichier d'origine ne change pas.", L"Retirer")) break;
+        Item *i = findItem(id); if (i) removeItem(*i); layout(); redraw(); break;
+    }
+    case A_TOOLS: showTools(); break;
+    case A_PDFADD: {
+        for (auto &f : chooseFiles(L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0")) if (pdfImages.size() < 100) pdfImages.push_back(f);
+        redraw(); break;
+    }
+    case A_PDFCLEAR: pdfImages.clear(); pdfStatus.clear(); lastPdf.clear(); redraw(); break;
+    case A_PDFLEVEL: pdfLevel = n; redraw(); break;
+    case A_PDFMAKE: {
+        std::wstring target = chooseSave(L"document.pdf");
+        if (target.empty()) break;
+        HCURSOR old = SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+        lastPdf.clear(); createPdf(target); SetCursor(old); redraw(); break;
+    }
+    case A_PDFSHRINK: {
+        std::vector<std::wstring> v = chooseFiles(L"Document PDF\0*.pdf\0");
+        if (v.empty()) break;
+        std::wstring target = chooseSave(L"document-compresse.pdf");
+        if (target.empty()) break;
+        HCURSOR old = SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+        lastPdf.clear(); compressPdf(v[0], target); SetCursor(old); redraw(); break;
+    }
+    case A_PDFSHOW: if (!lastPdf.empty()) showInFolder(lastPdf); break;
+    case A_KEY: askKey(); break;
+    case A_OCR: transcribe(); break;
+    case A_OCRCOPY: setClipboard(getText(hResult), L"Texte copié"); break;
+    case A_OCRNOTE: keepText(K_NOTE); break;
+    case A_OCRPROMPT: keepText(K_PROMPT); break;
     case A_ADDPR: newItem(); break;
     case A_DELPR: deleteItem(); break;
     case A_COPY: copyPrompt(page == 0 ? curItem : prioSel); break;
@@ -872,6 +968,7 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
     if (h == hDue && m == WM_KILLFOCUS) { LRESULT x = DefSubclassProc(h, m, w, l); if (!loadingUI) commitDue(); return x; }
     if (m == WM_KEYDOWN && w == 'A' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) { Edit_SetSel(h, 0, -1); return 0; }
     if (m == WM_CHAR && w == 1) return 0;
+    if (h == hTitle && curKind == K_BAD && m == WM_KEYDOWN && w == VK_RETURN) { PostMessageW(hMain, WM_COMMAND, 1000 + A_ADDPR, 0); return 0; }
     if (h == hTitle && m == WM_KEYDOWN && (w == VK_RETURN || w == VK_TAB)) { SetFocus(hBody); return 0; }
     if (h == hTitle && m == WM_CHAR && (w == L'\r' || w == L'\t')) return 0;
     if (h == hBody && m == WM_KEYDOWN && w == VK_TAB && GetKeyState(VK_SHIFT) < 0) { SetFocus(hTitle); return 0; }
@@ -901,10 +998,10 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
         HDC dc = GetDC(h);
         RECT r; SendMessageW(h, EM_GETRECT, 0, (LPARAM)&r);
         HideCaret(h);
-        SelectObject(dc, h == hBody ? fMono : fTitle);
+        SelectObject(dc, curKind == K_BAD ? (h == hBody ? fText : fBold) : h == hBody ? fMono : fTitle);
         SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGBX(C_MUTED));
         r.left += 2;
-        DrawTextW(dc, h == hBody ? L"Écris ici…" : L"Titre", -1, &r, DT_NOPREFIX | DT_WORDBREAK);
+        DrawTextW(dc, curKind == K_BAD ? (h == hBody ? L"Détails…" : L"Point à corriger  (Entrée : point suivant, Tab : détails)") : h == hBody ? L"Écris ici…" : L"Titre", -1, &r, DT_NOPREFIX | DT_WORDBREAK);
         ShowCaret(h);
         ReleaseDC(h, dc);
     }
@@ -933,6 +1030,8 @@ static void applyFonts(void) {
     SendMessageW(hBody, WM_SETFONT, (WPARAM)fMono, TRUE);
     SendMessageW(hPreview, WM_SETFONT, (WPARAM)fMono, TRUE);
     SendMessageW(hDue, WM_SETFONT, (WPARAM)fText, TRUE);
+    SendMessageW(hResult, WM_SETFONT, (WPARAM)fText, TRUE);
+    if (curKind == K_BAD) { SendMessageW(hTitle, WM_SETFONT, (WPARAM)fBold, TRUE); SendMessageW(hBody, WM_SETFONT, (WPARAM)fText, TRUE); }
     for (int i = 0; i < 9; i++) if (old[i]) DeleteObject(old[i]);
 }
 static void darkTitle(HWND h) {
@@ -969,6 +1068,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         hBody = mkEdit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, 2);
         hPreview = mkEdit(ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, 3);
         hDue = mkEdit(ES_AUTOHSCROLL, 4);
+        hResult = mkEdit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, 5);
+        SendMessageW(hResult, EM_SETLIMITTEXT, 400000, 0);
         SendMessageW(hTitle, EM_SETLIMITTEXT, 200, 0);
         SendMessageW(hBody, EM_SETLIMITTEXT, 400000, 0);
         SendMessageW(hPreview, EM_SETLIMITTEXT, 1000000, 0);
@@ -1075,7 +1176,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         mouseY = GET_Y_LPARAM(l);
         endDrag(TRUE);
         if (GetCapture() == h) ReleaseCapture();
-        bool byId = a == A_PROJECT || a == A_PROMPT || a == A_PHOTO || a == A_PHOTODEL || a == A_PHOTOCAP;
+        bool byId = a == A_BADCHECK || a == A_BADDEL || a == A_FILEOPEN || a == A_FILEDEL || a == A_PROJECT || a == A_PROMPT || a == A_PHOTO || a == A_PHOTODEL || a == A_PHOTOCAP;
         if (!wasDrag && a != A_NONE && a != A_RANKCARD && hit.act == a && (byId ? upId == id : hit.arg == arg)) run(a, id, (int)arg);
         return 0;
     }
@@ -1086,6 +1187,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (PtInRect(&areaSide, p)) scrollSide = max(0, min(scrollSide + delta, maxSide));
         else if (page == 0 && PtInRect(&areaList, p)) scrollList = max(0, min(scrollList + delta, maxList));
         else if (page == 1 && PtInRect(&areaPrio, p)) { scrollPrio = max(0, min(scrollPrio + delta, maxPrio)); if (dragging) updateDrag(); }
+        if (page == 0 && curKind == K_BAD) layout();
         redraw(); return 0;
     }
     case WM_KEYDOWN:
@@ -1105,7 +1207,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::wstring v = getText((HWND)l);
             std::wstring &dst = id == 1 ? i->title : i->body;
             if (dst != v) { dst = v; stamp(*i); }
-            if (id == 2) updateScrollbar(hBody);
+            if (curKind == K_BAD) layout(); else if (id == 2) updateScrollbar(hBody);
             redraw();
         }
         if (!l && id >= 1000 && !dragging && !dlg) run((Act)(id - 1000), "", 0);   /* raccourcis clavier */
@@ -1142,6 +1244,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, PWSTR cmd, int show) {
     }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     loadSession();
+    loadKey();
     GdiplusStartupInput gsi; ULONG_PTR token;
     GdiplusStartup(&token, &gsi, NULL);
     INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_STANDARD_CLASSES };

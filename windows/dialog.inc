@@ -2,6 +2,7 @@
 struct Dlg {
     const WCHAR *head, *msg, *okLabel;
     int fields;                 /* 0 = confirmation, 1 = un champ, 2 = connexion */
+    bool secret;                /* champ unique masque */
     WCHAR values[2][256];
     HWND edit[2];
     int result, hot; bool finished;
@@ -92,7 +93,7 @@ static int runDialog(Dlg *d) {
     RECT c; GetClientRect(h, &c);
     for (int k = 0; k < d->fields; k++) {
         RECT f = dlgField(c, k);
-        d->edit[k] = CreateWindowExW(0, L"EDIT", d->values[k], WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (k == 1 ? ES_PASSWORD : 0),
+        d->edit[k] = CreateWindowExW(0, L"EDIT", d->values[k], WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (k == 1 || d->secret ? ES_PASSWORD : 0),
                                      f.left + S(14), f.top + S(10), f.right - f.left - S(28), S(23), h, NULL, hInst, NULL);
         SendMessageW(d->edit[k], WM_SETFONT, (WPARAM)fText, TRUE);
         SendMessageW(d->edit[k], EM_SETLIMITTEXT, 200, 0);

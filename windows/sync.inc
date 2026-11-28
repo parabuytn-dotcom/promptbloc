@@ -169,12 +169,13 @@ static void mergeItem(const Json &j) {
     if (r.kind < 0) return;
     r.title = wide(j.get("title").str()); r.body = crlf(wide(j.get("body").str())); r.done = j.get("done").flag();
     r.pos = j.get("position").real(); r.due = j.get("due_at").num(); r.deleted = j.get("deleted").flag();
-    r.up = r.base = j.get("updated_at").num(); r.dirty = false; r.uploaded = r.kind == K_PHOTO;
+    r.up = r.base = j.get("updated_at").num(); r.dirty = false; r.uploaded = hasBlob(r.kind);
+    r.parent = j.get("parent_id").str(); if (!validId(r.parent)) r.parent.clear();
     for (size_t n = 0; n < items.size(); n++) if (items[n].id == r.id) {
         Item l = items[n];
         if (r.up == l.base) return;
         bool remoteWins = !l.dirty || r.up >= l.up;
-        if (l.dirty && r.kind != K_PHOTO && !l.deleted && !r.deleted && (l.title != r.title || lfOnly(l.body) != lfOnly(r.body))) {
+        if (l.dirty && !hasBlob(r.kind) && !l.deleted && !r.deleted && (l.title != r.title || lfOnly(l.body) != lfOnly(r.body))) {
             Item copy = remoteWins ? l : r;
             std::wstring name = copy.title.empty() ? L"Sans titre" : copy.title.substr(0, 150);
             copy.id = newId(); copy.title = name + L" (copie en conflit)"; copy.up = nowMs(); copy.base = 0; copy.dirty = true;
@@ -182,7 +183,7 @@ static void mergeItem(const Json &j) {
         }
         if (remoteWins) {
             r.uploaded = r.uploaded || l.uploaded; r.notified = l.notified; items[n] = r;
-            if (r.deleted && r.kind == K_PHOTO) DeleteFileW(photoPath(r.id).c_str());
+            if (r.deleted && hasBlob(r.kind)) DeleteFileW(blobPath(l).c_str());
         } else items[n].base = r.up;
         dirtyFile = true; return;
     }
@@ -195,7 +196,7 @@ static std::string projJson(const Proj &p) {
 static std::string itemJson(const Item &i) {
     return "{\"id\":" + q(i.id) + ",\"project_id\":" + q(i.pid) + ",\"kind\":" + q(KIND_ID[i.kind]) + ",\"title\":" + q(utf8(i.title))
            + ",\"body\":" + q(utf8(lfOnly(i.body))) + ",\"done\":" + (i.done ? "true" : "false") + ",\"position\":" + realS(i.pos)
-           + ",\"due_at\":" + numS(i.due) + ",\"deleted\":" + (i.deleted ? "true" : "false") + ",\"updated_at\":" + numS(i.up) + "}";
+           + ",\"due_at\":" + numS(i.due) + ",\"parent_id\":" + (i.parent.empty() ? std::string("null") : q(i.parent)) + ",\"deleted\":" + (i.deleted ? "true" : "false") + ",\"updated_at\":" + numS(i.up) + "}";
 }
 
 struct SyncJob { std::string email, password, refresh; };   /* password non vide : connexion */
@@ -203,6 +204,9 @@ struct SyncJob { std::string email, password, refresh; };   /* password non vide
 static std::wstring httpError(int status) {
     if (!status) return L"Hors ligne, nouvel essai automatique";
     return L"Erreur du serveur (" + std::to_wstring(status) + L")";
+}
+static std::string remoteObject(const std::string &uid, const Item &i) {
+    return i.kind == K_PHOTO ? "pb-photos/" + uid + "/" + i.id + ".jpg" : "pb-files/" + uid + "/" + i.id;
 }
 static std::wstring runSync(SyncJob &job) {
     std::string out;
@@ -269,18 +273,19 @@ static std::wstring runSync(SyncJob &job) {
         if (st < 200 || st >= 300) return httpError(st);
         onUI([&] { for (size_t b = a; b < sendP.size() && b < a + 100; b++) for (auto &p : projs) if (p.id == sendP[b].id && p.up == sendP[b].up) { p.dirty = false; p.base = p.up; dirtyFile = true; } });
     }
-    /* envoi des photos avant leurs fiches */
-    std::vector<std::string> up; std::vector<std::wstring> upPath;
-    onUI([&] { for (auto &i : items) if (i.kind == K_PHOTO && !i.deleted && !i.uploaded) { up.push_back(i.id); upPath.push_back(photoPath(i.id)); } });
+    /* envoi des photos et fichiers avant leurs fiches */
+    std::vector<Item> up; std::vector<std::wstring> upPath;
+    onUI([&] { for (auto &i : items) if (hasBlob(i.kind) && !i.deleted && !i.uploaded) { up.push_back(i); upPath.push_back(blobPath(i)); } });
     for (size_t a = 0; a < up.size(); a++) {
-        std::string jpg;
-        if (readAll(upPath[a], jpg) != 1) continue;
-        st = http(L"POST", "/storage/v1/object/pb-photos/" + uid + "/" + up[a] + ".jpg", jpg, token, L"x-upsert: true\r\n", out, L"image/jpeg");
+        std::string blob;
+        if (readAll(upPath[a], blob) != 1) continue;
+        st = http(L"POST", "/storage/v1/object/" + remoteObject(uid, up[a]), blob, token, L"x-upsert: true\r\n", out,
+                  up[a].kind == K_PHOTO ? L"image/jpeg" : L"application/octet-stream");
         if (st < 200 || st >= 300) return httpError(st);
-        onUI([&] { for (auto &i : items) if (i.id == up[a]) { i.uploaded = true; dirtyFile = true; } });
+        onUI([&] { for (auto &i : items) if (i.id == up[a].id) { i.uploaded = true; dirtyFile = true; } });
     }
     std::vector<Item> sendI;
-    onUI([&] { for (auto &i : items) if (i.dirty && (i.kind != K_PHOTO || i.uploaded || i.deleted)) sendI.push_back(i); });
+    onUI([&] { for (auto &i : items) if (i.dirty && (!hasBlob(i.kind) || i.uploaded || i.deleted)) sendI.push_back(i); });
     for (size_t a = 0; a < sendI.size(); a += 100) {
         std::string arr = "[";
         for (size_t b = a; b < sendI.size() && b < a + 100; b++) arr += (b > a ? "," : "") + itemJson(sendI[b]);
@@ -288,19 +293,19 @@ static std::wstring runSync(SyncJob &job) {
         if (st < 200 || st >= 300) return httpError(st);
         onUI([&] { for (size_t b = a; b < sendI.size() && b < a + 100; b++) for (auto &i : items) if (i.id == sendI[b].id && i.up == sendI[b].up) { i.dirty = false; i.base = i.up; dirtyFile = true; } });
         for (size_t b = a; b < sendI.size() && b < a + 100; b++)
-            if (sendI[b].deleted && sendI[b].kind == K_PHOTO) http(L"DELETE", "/storage/v1/object/pb-photos/" + uid + "/" + sendI[b].id + ".jpg", "", token, L"", out, L"text/plain");
+            if (sendI[b].deleted && hasBlob(sendI[b].kind)) http(L"DELETE", "/storage/v1/object/" + remoteObject(uid, sendI[b]), "", token, L"", out, L"text/plain");
     }
-    /* reception des images manquantes */
-    std::vector<std::string> need; std::vector<std::wstring> needPath;
-    onUI([&] { for (auto &i : items) if (i.kind == K_PHOTO && !i.deleted && !fileExists(photoPath(i.id))) { need.push_back(i.id); needPath.push_back(photoPath(i.id)); } });
+    /* reception des images et fichiers manquants */
+    std::vector<Item> need; std::vector<std::wstring> needPath;
+    onUI([&] { for (auto &i : items) if (hasBlob(i.kind) && !i.deleted && !fileExists(blobPath(i))) { need.push_back(i); needPath.push_back(blobPath(i)); } });
     int missing = 0;
     for (size_t a = 0; a < need.size(); a++) {
-        st = http(L"GET", "/storage/v1/object/authenticated/pb-photos/" + uid + "/" + need[a] + ".jpg", "", token, L"", out);
+        st = http(L"GET", "/storage/v1/object/authenticated/" + remoteObject(uid, need[a]), "", token, L"", out);
         if (st == 200 && writeAll(needPath[a] + L".part", out) && MoveFileExW((needPath[a] + L".part").c_str(), needPath[a].c_str(), MOVEFILE_REPLACE_EXISTING)) onUI([&] { afterMerge(); });
         else missing++;
     }
     SYSTEMTIME t; GetLocalTime(&t); WCHAR msg[80];
-    if (missing) wsprintfW(msg, L"Synchronisé, %d photo(s) en attente", missing);
+    if (missing) wsprintfW(msg, L"Synchronisé, %d fichier(s) en attente", missing);
     else wsprintfW(msg, L"Synchronisé à %02d:%02d", t.wHour, t.wMinute);
     return msg;
 }

@@ -8,6 +8,7 @@ struct RootView: View {
         TabView {
             ProjectsView().tabItem { Label("Projets", systemImage: "square.grid.2x2") }
             PrioritiesView().tabItem { Label("Priorités", systemImage: "list.number") }
+            ToolsView().tabItem { Label("Outils", systemImage: "wand.and.stars") }
             SyncView().tabItem { Label("Synchro", systemImage: "arrow.triangle.2.circlepath") }
         }
         .overlay(alignment: .top) {
@@ -161,7 +162,7 @@ struct ProjectView: View {
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(Kind.allCases) { k in
+                    ForEach(Kind.sections) { k in
                         Button { kind = k } label: {
                             Label(k.label, systemImage: k.icon)
                                 .font(.subheadline.weight(.semibold))
@@ -177,6 +178,8 @@ struct ProjectView: View {
             }
             if kind == .photo {
                 PhotoGrid(projectId: projectId)
+            } else if kind == .bad {
+                FixList(projectId: projectId)
             } else {
                 itemList
             }
@@ -186,7 +189,11 @@ struct ProjectView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if kind != .photo {
-                Button { open = Selection(id: store.addItem(projectId, kind)) } label: {
+                Button {
+                    let id = store.addItem(projectId, kind)
+                    // Les points à corriger s'écrivent directement dans la liste.
+                    if kind != .bad { open = Selection(id: id) }
+                } label: {
                     Image(systemName: "plus.circle.fill").font(.title2)
                 }
             }
@@ -261,6 +268,7 @@ struct ItemEditor: View {
                         .scrollContentBackground(.hidden)
                         .padding(10)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+                    if it.kind == .prompt { AttachmentList(promptId: itemId) }
                     HStack(spacing: 10) {
                         Button { store.edit(itemId) { $0.done.toggle() } } label: {
                             Label(it.done ? "À refaire" : "Terminé", systemImage: it.done ? "arrow.uturn.left" : "checkmark")
@@ -295,7 +303,7 @@ struct ItemEditor: View {
         }
         .onDisappear {
             // Un élément laissé entièrement vide est retiré.
-            if let it = store.item(itemId), it.title.isEmpty, it.body.isEmpty, it.dueAt == 0 { store.delete(itemId) }
+            if let it = store.item(itemId), it.title.isEmpty, it.body.isEmpty, it.dueAt == 0, store.attachments(itemId).isEmpty { store.delete(itemId) }
         }
     }
 

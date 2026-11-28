@@ -8,6 +8,7 @@ final class Store: ObservableObject {
         var items: [Item] = []
         var cursor: Int64 = 0
         var owner = ""
+        var version: Int?
     }
 
     @Published var data = Snapshot()
@@ -21,8 +22,14 @@ final class Store: ObservableObject {
     private var file: URL { folder.appendingPathComponent("notes.json") }
     var photoFolder: URL { folder.appendingPathComponent("photos", isDirectory: true) }
 
+    var fileFolder: URL { folder.appendingPathComponent("fichiers", isDirectory: true) }
+
     init() {
         try? FileManager.default.createDirectory(at: photoFolder, withIntermediateDirectories: true)
+        defer {
+            // L'ancienne version ignorait les fichiers joints : on relit tout une fois.
+            if data.version != 2 { data.cursor = 0; data.version = 2 }
+        }
         guard FileManager.default.fileExists(atPath: file.path) else { return }
         do {
             let raw = try Data(contentsOf: file)
@@ -114,8 +121,58 @@ final class Store: ObservableObject {
     }
 
     func delete(_ id: String) {
+        for child in data.items where child.parentId == id && !child.deleted { delete(child.id) }
+        if let it = item(id) { removeBlob(it) }
         edit(id) { $0.deleted = true }
-        try? FileManager.default.removeItem(at: photoURL(id))
+    }
+
+    // MARK: fichiers joints
+    static let maxAttachment = 10 * 1024 * 1024
+
+    func fileURL(_ it: Item) -> URL {
+        var name = it.title.components(separatedBy: CharacterSet(charactersIn: "/\\:\0")).joined(separator: "_")
+        if name.isEmpty || name == "." || name == ".." { name = "fichier" }
+        while name.utf8.count > 200 { name.removeFirst() }
+        return fileFolder.appendingPathComponent(it.id, isDirectory: true).appendingPathComponent(name)
+    }
+    func blobURL(_ it: Item) -> URL { it.kind == .file ? fileURL(it) : photoURL(it.id) }
+    func removeBlob(_ it: Item) {
+        guard it.hasBlob else { return }
+        try? FileManager.default.removeItem(at: it.kind == .file ? fileURL(it).deletingLastPathComponent() : photoURL(it.id))
+    }
+    func writeBlob(_ raw: Data, for it: Item) throws {
+        let url = blobURL(it)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try raw.write(to: url, options: .atomic)
+    }
+    func attachments(_ promptId: String) -> [Item] {
+        data.items.filter { !$0.deleted && $0.kind == .file && $0.parentId == promptId }.sorted { ($0.position, $0.id) < ($1.position, $1.id) }
+    }
+    func attach(_ raw: Data, named name: String, to promptId: String) {
+        guard let owner = item(promptId) else { return }
+        guard raw.count <= Store.maxAttachment else { show("Fichier trop gros : 10 Mo au maximum"); return }
+        let last = data.items.filter { !$0.deleted && $0.kind == .file }.map(\.position).max() ?? 0
+        var it = Item(id: UUID().uuidString.lowercased(), projectId: owner.projectId, kind: .file,
+                      position: last + 1024, updatedAt: nowMs())
+        it.title = String(name.suffix(200))
+        it.parentId = promptId
+        do { try writeBlob(raw, for: it) } catch { show("Impossible d'enregistrer le fichier"); return }
+        data.items.append(it)
+        changed()
+    }
+    func attach(from url: URL, to promptId: String) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size <= Store.maxAttachment else { show("Fichier trop gros : 10 Mo au maximum"); return }
+        guard let raw = try? Data(contentsOf: url) else { show("Impossible de lire ce fichier"); return }
+        attach(raw, named: url.lastPathComponent, to: promptId)
+    }
+
+    func addText(_ text: String, to projectId: String, as kind: Kind) {
+        let id = addItem(projectId, kind)
+        edit(id) { $0.body = String(text.prefix(900_000)) }
+        show((kind == .note ? "Note ajoutée à " : "Prompt ajouté à ") + (project(projectId)?.name ?? ""))
     }
 
     func moveQueue(from: IndexSet, to: Int) {

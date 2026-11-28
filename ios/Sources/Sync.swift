@@ -22,6 +22,26 @@ private struct RemoteItem: Codable {
     var id: String, project_id: String, kind: String, title: String, body: String
     var done: Bool, position: Double, due_at: Int64, deleted: Bool, updated_at: Int64
     var server_at: Int64?
+    var parent_id: String?
+
+    // PostgREST exige les mêmes clés sur toutes les lignes d'un envoi : parent_id part même vide.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(project_id, forKey: .project_id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(title, forKey: .title)
+        try c.encode(body, forKey: .body)
+        try c.encode(done, forKey: .done)
+        try c.encode(position, forKey: .position)
+        try c.encode(due_at, forKey: .due_at)
+        try c.encode(deleted, forKey: .deleted)
+        try c.encode(updated_at, forKey: .updated_at)
+        try c.encode(parent_id, forKey: .parent_id)
+    }
+    enum CodingKeys: String, CodingKey {
+        case id, project_id, kind, title, body, done, position, due_at, deleted, updated_at, server_at, parent_id
+    }
 }
 private struct Session: Decodable {
     struct User: Decodable { let id: String }
@@ -170,10 +190,10 @@ final class Syncer: ObservableObject {
             }
             try await pull()
             try await push()
-            let missing = await downloadPhotos()
+            let missing = await downloadBlobs()
             store.saveNow()
             let time = Date().formatted(date: .omitted, time: .shortened)
-            status = missing == 0 ? "Synchronisé à \(time)" : "Synchronisé à \(time), \(missing) photo(s) en attente"
+            status = missing == 0 ? "Synchronisé à \(time)" : "Synchronisé à \(time), \(missing) fichier(s) en attente"
         } catch is URLError {
             status = "Hors ligne : la synchronisation reprendra avec la connexion."
         } catch {
@@ -217,7 +237,8 @@ final class Syncer: ObservableObject {
             guard let kind = Kind(rawValue: r.kind) else { continue }
             var remote = Item(id: r.id, projectId: r.project_id, kind: kind, title: r.title, body: r.body, done: r.done,
                               position: r.position, dueAt: r.due_at, deleted: r.deleted, updatedAt: r.updated_at,
-                              base: r.updated_at, dirty: false, uploaded: kind == .photo)
+                              base: r.updated_at, dirty: false, uploaded: kind == .photo || kind == .file,
+                              parentId: r.parent_id)
             guard let i = store.data.items.firstIndex(where: { $0.id == r.id }) else {
                 store.data.items.append(remote)
                 continue
@@ -226,7 +247,7 @@ final class Syncer: ObservableObject {
             if r.updated_at == local.base { continue }
             let remoteWins = !local.dirty || r.updated_at >= local.updatedAt
             // Modifié des deux côtés : le texte perdant est gardé dans une copie.
-            if local.dirty && kind != .photo && !local.deleted && !r.deleted && (local.title != r.title || local.body != r.body) {
+            if local.dirty && !local.hasBlob && !local.deleted && !r.deleted && (local.title != r.title || local.body != r.body) {
                 var copy = remoteWins ? local : remote
                 copy.id = UUID().uuidString.lowercased()
                 copy.title = String((copy.displayTitle + " (copie en conflit)").prefix(900))
@@ -238,7 +259,7 @@ final class Syncer: ObservableObject {
             if remoteWins {
                 remote.uploaded = remote.uploaded || local.uploaded
                 store.data.items[i] = remote
-                if remote.deleted { try? FileManager.default.removeItem(at: store.photoURL(r.id)) }
+                if remote.deleted { store.removeBlob(local) }
             } else {
                 store.data.items[i].base = r.updated_at
             }
@@ -267,43 +288,46 @@ final class Syncer: ObservableObject {
             }
         }
 
-        // Les photos partent d'abord, pour que l'autre appareil trouve l'image.
-        let waiting = store.data.items.filter { $0.kind == .photo && !$0.uploaded && !$0.deleted }
-        for photo in waiting {
-            guard let jpeg = try? Data(contentsOf: store.photoURL(photo.id)) else { continue }
-            _ = try await send("POST", "/storage/v1/object/pb-photos/\(userId)/\(photo.id).jpg", body: jpeg, token: access,
-                               headers: ["Content-Type": "image/jpeg", "x-upsert": "true"])
-            if let i = store.data.items.firstIndex(where: { $0.id == photo.id }) { store.data.items[i].uploaded = true }
+        // Les photos et fichiers partent d'abord, pour que l'autre appareil les trouve.
+        let waiting = store.data.items.filter { $0.hasBlob && !$0.uploaded && !$0.deleted }
+        for blob in waiting {
+            guard let raw = try? Data(contentsOf: store.blobURL(blob)) else { continue }
+            _ = try await send("POST", "/storage/v1/object/" + remoteObject(blob), body: raw, token: access,
+                               headers: ["Content-Type": blob.kind == .photo ? "image/jpeg" : "application/octet-stream", "x-upsert": "true"])
+            if let i = store.data.items.firstIndex(where: { $0.id == blob.id }) { store.data.items[i].uploaded = true }
         }
 
-        let items = store.data.items.filter { $0.dirty && ($0.kind != .photo || $0.uploaded || $0.deleted) }
+        let items = store.data.items.filter { $0.dirty && (!$0.hasBlob || $0.uploaded || $0.deleted) }
         for start in stride(from: 0, to: items.count, by: 100) {
             let batch = Array(items[start..<min(start + 100, items.count)])
             try await upsert("pb_items", batch.map {
                 RemoteItem(id: $0.id, project_id: $0.projectId, kind: $0.kind.rawValue, title: $0.title, body: $0.body, done: $0.done,
-                           position: $0.position, due_at: $0.dueAt, deleted: $0.deleted, updated_at: $0.updatedAt)
+                           position: $0.position, due_at: $0.dueAt, deleted: $0.deleted, updated_at: $0.updatedAt, parent_id: $0.parentId)
             })
             for sent in batch {
                 if let i = store.data.items.firstIndex(where: { $0.id == sent.id }), store.data.items[i].updatedAt == sent.updatedAt {
                     store.data.items[i].dirty = false
                     store.data.items[i].base = sent.updatedAt
                 }
-                if sent.deleted && sent.kind == .photo {
-                    _ = try? await send("DELETE", "/storage/v1/object/pb-photos/\(userId)/\(sent.id).jpg", token: access,
+                if sent.deleted && sent.hasBlob {
+                    _ = try? await send("DELETE", "/storage/v1/object/" + remoteObject(sent), token: access,
                                         headers: ["Content-Type": "text/plain"])
                 }
             }
         }
     }
 
-    private func downloadPhotos() async -> Int {
+    private func remoteObject(_ it: Item) -> String {
+        it.kind == .photo ? "pb-photos/\(userId)/\(it.id).jpg" : "pb-files/\(userId)/\(it.id)"
+    }
+
+    private func downloadBlobs() async -> Int {
         var missing = 0
-        for photo in store.data.items where photo.kind == .photo && !photo.deleted {
-            let url = store.photoURL(photo.id)
-            if FileManager.default.fileExists(atPath: url.path) { continue }
+        for blob in store.data.items where blob.hasBlob && !blob.deleted {
+            if FileManager.default.fileExists(atPath: store.blobURL(blob).path) { continue }
             do {
-                let data = try await send("GET", "/storage/v1/object/authenticated/pb-photos/\(userId)/\(photo.id).jpg", token: access)
-                try data.write(to: url, options: .atomic)
+                let raw = try await send("GET", "/storage/v1/object/authenticated/" + remoteObject(blob), token: access)
+                try store.writeBlob(raw, for: blob)
                 store.objectWillChange.send()
             } catch { missing += 1 }
         }
