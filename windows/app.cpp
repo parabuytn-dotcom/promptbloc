@@ -205,6 +205,7 @@ static int slotOf(int i) { /* case occupee par la carte i pendant un glissement 
 
 struct BadLayout { RECT title, body; bool found; };
 static BadLayout activeBad(void);
+static void scrollToActive(void);
 /* ---------------- Mise en page des champs de saisie ---------------- */
 static void updateScrollbar(HWND h) {
     if (!IsWindowVisible(h)) return;
@@ -688,6 +689,7 @@ static void afterMerge(void) {
         if (GetFocus() != hDue) SetWindowTextW(hDue, formatDue(i->due).c_str());
         loadingUI = FALSE;
     }
+    if (page == 0 && curKind == K_BAD && (GetFocus() == hTitle || GetFocus() == hBody)) scrollToActive();
     queue_ = buildQueue();
     if (page == 1) {
         if (queuePos(prioSel) < 0) prioSel = nQueue ? queue_[0] : "";
@@ -1207,7 +1209,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::wstring v = getText((HWND)l);
             std::wstring &dst = id == 1 ? i->title : i->body;
             if (dst != v) { dst = v; stamp(*i); }
-            if (curKind == K_BAD) layout(); else if (id == 2) updateScrollbar(hBody);
+            if (curKind == K_BAD) { scrollToActive(); layout(); } else if (id == 2) updateScrollbar(hBody);
             redraw();
         }
         if (!l && id >= 1000 && !dragging && !dlg) run((Act)(id - 1000), "", 0);   /* raccourcis clavier */
