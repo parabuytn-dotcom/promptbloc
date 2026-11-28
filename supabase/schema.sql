@@ -1,0 +1,10 @@
+-- Résumé du schéma appliqué à la base (tables préfixées pb_).
+-- Colonnes communes : id uuid, user_id, deleted, updated_at (ms, côté appareil), server_at (ms, curseur de synchronisation).
+--   pb_projects : name, color, position
+--   pb_items    : project_id, kind (prompt|feature|good|bad|note|reminder|photo), title, body, done, position, due_at
+--   pb_members  : comptes autorisés (écriture réservée à l'administrateur de la base)
+-- Sécurité : RLS ; chaque compte autorisé ne voit que ses lignes. Photos dans le bucket privé pb-photos/<user_id>/.
+-- Déclencheur pb_stamp : une écriture plus ancienne que la ligne existante est ignorée.
+--
+-- Autoriser un compte (à lancer dans l'éditeur SQL) :
+-- insert into public.pb_members select id from auth.users where email = 'ton@email';

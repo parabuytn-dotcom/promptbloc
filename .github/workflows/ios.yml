@@ -1,0 +1,35 @@
+name: Compiler le .ipa
+on:
+  push:
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+      - name: Compiler sans signature (iLoader signe à l'installation)
+        working-directory: ios
+        run: |
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -project PromptBloc.xcodeproj -scheme PromptBloc -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tee xcodebuild.log | grep -E 'error:|warning: unre|BUILD' || { grep -E 'error' xcodebuild.log; exit 1; }
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PromptBloc.app Payload/
+          zip -qr ../PromptBloc.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PromptBloc-ipa
+          path: PromptBloc.ipa
+      - name: Publier dans les versions du dépôt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete derniere --yes --cleanup-tag || true
+          gh release create derniere PromptBloc.ipa --title "PromptBloc iPhone" --notes "Dernière version compilée." --target "$GITHUB_SHA"

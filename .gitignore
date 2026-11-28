@@ -1,0 +1,4 @@
+windows/*.exe
+windows/*.res
+ios/*.xcodeproj
+ios/Info.plist
